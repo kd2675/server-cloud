@@ -228,7 +228,7 @@ public class CloudConfig {
                                 )
                                 .retry(retryConfig -> retryConfig
                                         .setRetries(2)
-                                        .setMethods(HttpMethod.GET, HttpMethod.POST)
+                                        .setMethods(HttpMethod.GET)
                                         .setSeries(HttpStatus.Series.SERVER_ERROR)
                                 )
                         )

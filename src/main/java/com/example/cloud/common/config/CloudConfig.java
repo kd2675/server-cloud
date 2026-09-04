@@ -216,6 +216,18 @@ public class CloudConfig {
                         )
                         .uri(LB_SERVICE_BATCH)
                 )
+                // 구매 작업을 포함하는 동기 POST는 상태 코드 fallback 시 동일 요청이 재실행될 수 있다.
+                .route("service-batch-service-no-fallback", r -> r
+                        .path("/service/batch/api/gateway/service")
+                        .and()
+                        .method(HttpMethod.POST)
+                        .filters(f -> f
+                                .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
+                                .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
+                                .setRequestHeader(AUTH_HEADER, "second")
+                        )
+                        .uri(LB_SERVICE_BATCH)
+                )
                 .route("service-batch-loadbalanced", r -> r.path("/service/batch/**")
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))

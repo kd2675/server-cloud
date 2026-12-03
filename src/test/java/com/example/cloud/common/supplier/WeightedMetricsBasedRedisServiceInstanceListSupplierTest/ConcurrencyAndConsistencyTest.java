@@ -140,11 +140,11 @@ class ConcurrencyAndConsistencyTest extends WeightedMetricsTestBase {
         when(reactiveValueOperations.get("loadbalancer:metrics:service-batch-1"))
             .thenReturn(Mono.just(fastMetrics));
 
-        // 느린 응답 (2초 지연)
+        // 느린 응답 (120ms 지연)
         when(reactiveValueOperations.get("loadbalancer:health:service-batch-2"))
             .thenReturn(Mono.just(healthyData));
         when(reactiveValueOperations.get("loadbalancer:metrics:service-batch-2"))
-            .thenReturn(Mono.delay(Duration.ofSeconds(2)).thenReturn(Mono.just(slowMetrics)).flatMap(m -> m));
+            .thenReturn(Mono.delay(Duration.ofMillis(120)).thenReturn(Mono.just(slowMetrics)).flatMap(m -> m));
 
         // 실패하는 응답
         when(reactiveValueOperations.get("loadbalancer:health:service-batch-3"))

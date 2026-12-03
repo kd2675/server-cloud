@@ -61,7 +61,6 @@ public class CloudConfig {
     private static final String LB_SERVICE_COCOIN = "lb://service-cocoin";
     private static final String LB_SERVER_BATCH = "lb://server-batch";
 
-    private static final String LB_SERVICE_BATCH_BACKUP = "lb://service-batch-backup";
 
 
 
@@ -216,11 +215,11 @@ public class CloudConfig {
                         )
                         .uri(LB_SERVICE_BATCH)
                 )
-                // 구매 작업을 포함하는 동기 POST는 상태 코드 fallback 시 동일 요청이 재실행될 수 있다.
-                .route("service-batch-service-no-fallback", r -> r
-                        .path("/service/batch/api/gateway/service")
+                // A write may already have taken effect when the worker returns an error or loses the response.
+                .route("service-batch-write-no-fallback", r -> r
+                        .path("/service/batch/**")
                         .and()
-                        .method(HttpMethod.POST)
+                        .method(HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE)
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
@@ -245,17 +244,6 @@ public class CloudConfig {
                                 )
                         )
                         .uri(LB_SERVICE_BATCH) // 로드밸런서 URI 사용
-                )
-                // 백업 라우트: fallback 진입 시 동일 경로를 백업 클러스터로 전달
-                .route("service-batch-backup-loadbalanced", r -> r.path("/fallback/service-batch", "/fallback/service-batch/**")
-                        .filters(f -> f
-                                .rewritePath("/fallback/service-batch(?<segment>/?.*)", "/service/batch${segment}") // 원래 서비스 경로로 정규화
-                                .setRequestHeader("X-Fallback-Routed", "true")
-                                .setRequestHeader(AUTH_HEADER, "second")
-                                .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
-                                .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-                        )
-                        .uri(LB_SERVICE_BATCH_BACKUP)
                 )
 
                 .build();

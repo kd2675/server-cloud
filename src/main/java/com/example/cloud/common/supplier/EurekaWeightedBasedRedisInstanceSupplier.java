@@ -2,6 +2,8 @@ package com.example.cloud.common.supplier;
 
 import com.example.cloud.common.instance.LoadBalancedServiceBatchInstance;
 import com.example.cloud.common.instance.WeightedInstance;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cloud.client.ServiceInstance;
@@ -10,11 +12,13 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -30,7 +34,10 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
 
     // Redis 캐시 사용
     private final ReactiveRedisTemplate<String, Object> reactiveRedisTemplate;
-    private final long CACHE_TTL_SECONDS = 30; // 30초 TTL
+    private static final long CACHE_TTL_SECONDS = 30;
+    private static final Duration REDIS_TIMEOUT = Duration.ofMillis(500);
+    private final Map<String, HealthSample> localHealth = new ConcurrentHashMap<>();
+    private Disposable monitoring;
 
     // Redis 키 패턴
     private static final String METRICS_KEY_PREFIX = "loadbalancer:metrics:";
@@ -41,23 +48,26 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     private static final double MAX_WEIGHT = 10.0;
     private static final String LOAD_BALANCING_STRATEGY = "WEIGHTED"; // WEIGHTED, BEST_ONLY, THRESHOLD
 
+    @Autowired
     public EurekaWeightedBasedRedisInstanceSupplier(
             ConfigurableApplicationContext context,
             DiscoveryClient discoveryClient,
             @Autowired(required = false) ReactiveRedisTemplate<String, Object> reactiveRedisTemplate) {
+        this(discoveryClient, reactiveRedisTemplate, WebClient.builder()
+                .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(2 * 1024 * 1024)).build());
+    }
 
+    EurekaWeightedBasedRedisInstanceSupplier(DiscoveryClient discoveryClient,
+                                             ReactiveRedisTemplate<String, Object> reactiveRedisTemplate,
+                                             WebClient webClient) {
         this.discoveryClient = discoveryClient;
         this.reactiveRedisTemplate = reactiveRedisTemplate;
-        this.webClient = WebClient.builder()
-                .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(2 * 1024 * 1024))
-                .build();
+        this.webClient = webClient;
 
         log.info("EurekaWeightedBasedRedisInstanceSupplier 초기화 완료 (Redis: {}, 전략: {})",
                 reactiveRedisTemplate != null,
                 LOAD_BALANCING_STRATEGY);
 
-        // 백그라운드 모니터링 시작
-        startMetricsAndHealthMonitoring();
     }
 
     @Override
@@ -70,12 +80,10 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      */
     @Override
     public Flux<List<ServiceInstance>> get() {
-        return getHealthyInstancesFromRedis()
+        return getHealthyInstances(serviceId)
                 .flatMap(this::createWeightedInstanceListAsync)
-                .onErrorResume(error -> {
-                    log.warn("Redis에서 인스턴스 조회 실패, fallback 사용: {}", error.getMessage());
-                    return Mono.just(getFallbackInstances());
-                })
+                .onErrorReturn(List.of())
+                .flatMap(instances -> instances.isEmpty() ? getFallbackInstances() : Mono.just(instances))
                 .flux();
     }
 
@@ -85,7 +93,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     private Mono<List<ServiceInstance>> createWeightedInstanceListAsync(List<LoadBalancedServiceBatchInstance> healthyInstances) {
         if (healthyInstances.isEmpty()) {
             log.warn("건강한 service-batch 인스턴스가 없습니다. fallback 인스턴스를 반환합니다.");
-            return Mono.just(getFallbackInstances());
+            return Mono.just(List.of());
         }
 
         return Flux.fromIterable(healthyInstances)
@@ -97,10 +105,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                 .collectList()
                 .map(this::createWeightedInstanceList)
                 .doOnError(error -> log.error("가중 기반 인스턴스 선택 실패", error))
-                .onErrorResume(error -> {
-                    log.warn("에러 발생으로 인한 Fallback 사용: {}", error.getMessage());
-                    return Mono.just(getFallbackInstances());  // 이제 에러 시에만 실행!
-                });
+                .onErrorReturn(List.of());
     }
 
     /**
@@ -109,7 +114,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     private List<ServiceInstance> createWeightedInstanceList(List<Map.Entry<ServiceInstance, Double>> entries) {
         if (entries.isEmpty()) {
             log.warn("entries in null");
-            return getFallbackInstances();
+            return List.of();
         }
 
         // 타입 안전한 가중치 계산
@@ -189,7 +194,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                 })
                 .collect(Collectors.joining(" | "));
 
-        log.info("가중 기반 로드밸런싱: {} | 총 인스턴스: {}", weightInfo, totalCopies);
+        log.debug("가중 기반 로드밸런싱: {} | 총 인스턴스: {}", weightInfo, totalCopies);
 
         // 효율성 평가
         double avgLoadScore = weightedInstances.stream()
@@ -202,7 +207,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                         avgLoadScore < 70 ? "FAIR" : "POOR";
 
         // Java 스타일 포맷팅으로 수정
-        log.info("로드밸런싱 효율성: {} (평균점수: {})", efficiency, String.format("%.1f", avgLoadScore));
+        log.debug("로드밸런싱 효율성: {} (평균점수: {})", efficiency, String.format("%.1f", avgLoadScore));
     }
 
     /**
@@ -228,7 +233,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
 
             return metricsMono
                     .cast(Map.class)
-                    .timeout(Duration.ofSeconds(3))
+                    .timeout(REDIS_TIMEOUT)
                     .map(metrics -> {
                         Object loadScore = metrics.get("loadScore");
                         if (loadScore instanceof Number) {
@@ -239,7 +244,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                         return 100.0;
                     })
                     .switchIfEmpty(Mono.just(100.0))
-                    .doOnNext(tick -> log.info("부하점수 : {} -> {}", instance.getInstanceId(), tick))
+                    .doOnNext(tick -> log.debug("부하점수 : {} -> {}", instance.getInstanceId(), tick))
                     .doOnError(error -> log.error("부하점수 조회 실패 ({}): {}", instance.getInstanceId(), error.getMessage()))
                     .onErrorReturn(100.0);
         } catch (Exception e) {
@@ -252,126 +257,73 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      * Fallback 인스턴스는 매번 Eureka에서 다시 조회한다.
      * service-batch-backup이 server-cloud 기동 이후 등록되어도 재시작 없이 반영하기 위해서다.
      */
-    private List<ServiceInstance> getFallbackInstances() {
-        List<ServiceInstance> fallbackList = getDiscoveredInstances(serviceBackupId).stream()
-                .map(instance -> (ServiceInstance) instance)
-                .collect(Collectors.toList());
-
-        if (fallbackList.isEmpty()) {
-            log.warn("Fallback 인스턴스가 없습니다. serviceId={}", serviceBackupId);
-            return Collections.emptyList();
-        }
-
-        String instanceIds = fallbackList.stream()
-                .map(ServiceInstance::getInstanceId)
-                .collect(Collectors.joining(","));
-        log.info("Fallback 인스턴스 사용: {} 개 ({})", fallbackList.size(), instanceIds);
-        return fallbackList;
+    private Mono<List<ServiceInstance>> getFallbackInstances() {
+        return getHealthyInstances(serviceBackupId).map(instances ->
+                instances.stream().map(ServiceInstance.class::cast).toList());
     }
 
-    private void startMetricsAndHealthMonitoring() {
-        // 15초마다 헬스체크 및 메트릭 수집
-        Flux.interval(Duration.ofSeconds(15))
-                .doOnNext(tick -> {
-                    log.info("메트릭 및 헬스 모니터링 시작 ({})", tick);
-                    performHealthAndMetricsCheck();
-                })
+    @PostConstruct
+    void startMonitoring() {
+        monitoring = Flux.interval(Duration.ZERO, Duration.ofSeconds(15))
+                .onBackpressureDrop()
+                .concatMap(tick -> pollHealth()
+                        .doOnError(error -> log.warn("Batch worker health polling failed", error))
+                        .onErrorResume(error -> Mono.empty()), 1)
                 .subscribe();
     }
 
-    private void performHealthAndMetricsCheck() {
-        monitorServiceInstances(this.serviceId);
-        monitorServiceInstances(this.serviceBackupId);
+    @PreDestroy
+    void stopMonitoring() {
+        if (monitoring != null) {
+            monitoring.dispose();
+        }
     }
 
-    private void monitorServiceInstances(String targetServiceId) {
-        getDiscoveredInstances(targetServiceId).parallelStream().forEach(instance -> {
-            try {
-                // 1. Actuator 헬스체크
-                checkActuatorHealth(instance);
-
-                // 2. 메트릭 수집 (건강한 경우에만)
-                if (instance.isHealthy.get()) {
-                    collectLoadMetrics(instance);
-                }
-            } catch (Exception e) {
-                log.error("인스턴스 {} 모니터링 실패: {}", instance.getInstanceId(), e.getMessage());
-            }
+    Mono<Void> pollHealth() {
+        return Mono.defer(() -> {
+            List<LoadBalancedServiceBatchInstance> instances = new ArrayList<>(getDiscoveredInstances(serviceId));
+            instances.addAll(getDiscoveredInstances(serviceBackupId));
+            Set<String> ids = instances.stream().map(ServiceInstance::getInstanceId).collect(Collectors.toSet());
+            localHealth.keySet().retainAll(ids);
+            return Flux.fromIterable(instances).flatMap(this::monitorInstance, 8).then();
         });
     }
 
-    /**
-     * Actuator health 엔드포인트로 헬스체크 + Redis 저장
-     */
-    private void checkActuatorHealth(LoadBalancedServiceBatchInstance instance) {
-        String healthUrl = instance.getUri() + "/actuator/health";
-
-        webClient.get()
-                .uri(healthUrl)
+    private Mono<Void> monitorInstance(LoadBalancedServiceBatchInstance instance) {
+        return webClient.get()
+                .uri(instance.getUri() + "/actuator/health")
                 .retrieve()
                 .toBodilessEntity()
                 .timeout(Duration.ofSeconds(5))
-                .subscribe(
-                        response -> {
-                            boolean wasHealthy = instance.isHealthy.get();
-                            boolean isHealthy = response.getStatusCode().is2xxSuccessful();
-                            instance.isHealthy.set(isHealthy);
-
-                            // Redis에 헬스 상태 저장
-                            saveHealthStatusToRedis(instance.getInstanceId(), isHealthy)
-                                    .subscribe();
-
-                            if (wasHealthy != isHealthy) {
-                                log.info("인스턴스 {}:{} 헬스 상태 변경: {} -> {}",
-                                        instance.getHost(), instance.getPort(),
-                                        wasHealthy ? "UP" : "DOWN",
-                                        isHealthy ? "UP" : "DOWN");
-                            }
-                        },
-                        error -> {
-                            if (instance.isHealthy.getAndSet(false)) {
-                                log.warn("인스턴스 {}:{} 헬스체크 실패: {}",
-                                        instance.getHost(), instance.getPort(),
-                                        error.getMessage());
-
-                                // Redis에 DOWN 상태 저장
-                                saveHealthStatusToRedis(instance.getInstanceId(), false)
-                                        .subscribe();
-                            }
-                        }
-                );
+                .map(response -> response.getStatusCode().is2xxSuccessful())
+                .onErrorReturn(false)
+                .flatMap(healthy -> {
+                    String id = instance.getInstanceId();
+                    HealthSample previous = localHealth.put(id, new HealthSample(healthy, System.currentTimeMillis()));
+                    if (previous == null || previous.healthy() != healthy) {
+                        log.info("Batch worker health changed: instance={}, healthy={}", id, healthy);
+                    }
+                    return cacheSafely(() -> saveHealthStatusToRedis(id, healthy))
+                            .then(healthy ? collectLoadMetrics(instance) : cacheSafely(() -> removeMetricsFromRedis(id)));
+                });
     }
 
-    /**
-     * 메트릭 수집 + Redis 저장
-     */
-    private void collectLoadMetrics(LoadBalancedServiceBatchInstance instance) {
-        String metricsUrl = instance.getUri() + "/service/batch/metrics/load";
-
-        webClient.get()
-                .uri(metricsUrl)
+    private Mono<Void> collectLoadMetrics(LoadBalancedServiceBatchInstance instance) {
+        String id = instance.getInstanceId();
+        return webClient.get()
+                .uri(instance.getUri() + "/service/batch/metrics/load")
                 .retrieve()
                 .bodyToMono(Map.class)
                 .timeout(Duration.ofSeconds(8))
-                .subscribe(
-                        metrics -> {
-                            String instanceId = instance.getInstanceId();
-
-                            // Redis에 메트릭 저장
-                            saveMetricsToRedis(instanceId, metrics)
-                                    .subscribe();
-                        },
-                        error -> {
-                            log.error("인스턴스 {}:{} 메트릭 수집 실패: {}",
-                                    instance.getHost(), instance.getPort(),
-                                    error.getMessage());
-
-                            // Redis에서 메트릭 제거
-                            removeMetricsFromRedis(instance.getInstanceId())
-                                    .subscribe();
-                        }
-                );
+                .flatMap(metrics -> cacheSafely(() -> saveMetricsToRedis(id, metrics)))
+                .onErrorResume(error -> cacheSafely(() -> removeMetricsFromRedis(id)));
     }
+
+    private Mono<Void> cacheSafely(java.util.function.Supplier<Mono<Void>> write) {
+        return Mono.defer(write).timeout(REDIS_TIMEOUT).onErrorResume(error -> Mono.empty());
+    }
+
+    private record HealthSample(boolean healthy, long checkedAt) {}
 
     /**
      * Redis에 헬스 상태 저장 (타입 안전한 방식)
@@ -432,29 +384,13 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     /**
      * Redis에서 건강한 인스턴스 목록 조회 - 타입 안전
      */
-    private Mono<List<LoadBalancedServiceBatchInstance>> getHealthyInstancesFromRedis() {
+    private Mono<List<LoadBalancedServiceBatchInstance>> getHealthyInstances(String targetServiceId) {
+        List<LoadBalancedServiceBatchInstance> instances = getDiscoveredInstances(targetServiceId);
         if (reactiveRedisTemplate == null) {
-            // Redis가 없으면 로컬 상태 기반으로 필터링
-            List<LoadBalancedServiceBatchInstance> instances = getDiscoveredInstances(this.serviceId);
-            List<LoadBalancedServiceBatchInstance> healthyInstances = instances.stream()
-                    .filter(instance -> instance.isHealthy.get())
-                    .collect(Collectors.toList());
-
-            log.error("Redis 미사용 - 로컬 건강한 인스턴스: {}/{}", healthyInstances.size(), instances.size());
-            return Mono.just(healthyInstances);
+            return Mono.just(instances.stream().filter(this::locallyHealthy).toList());
         }
 
-        // Redis 상태 확인
-        List<Mono<LoadBalancedServiceBatchInstance>> healthChecks = getDiscoveredInstances(this.serviceId).stream()
-                .map(this::checkInstanceHealthInRedis)
-                .collect(Collectors.toList());
-
-        return Flux.fromIterable(healthChecks)
-                .flatMap(mono -> mono)
-                .filter(Objects::nonNull)
-                .collectList()
-                .doOnNext(healthyList ->
-                        log.info("Redis 기반 건강한 인스턴스: {}/{}", healthyList.size(), getDiscoveredInstances(this.serviceId).size()));
+        return Flux.fromIterable(instances).flatMap(this::checkInstanceHealthInRedis).collectList();
     }
 
     private List<LoadBalancedServiceBatchInstance> getDiscoveredInstances(String targetServiceId) {
@@ -472,57 +408,35 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      * Redis에서 개별 인스턴스 헬스 상태 확인 - 완전 NPE 방지 버전
      */
     private Mono<LoadBalancedServiceBatchInstance> checkInstanceHealthInRedis(LoadBalancedServiceBatchInstance instance) {
-        // reactiveRedisTemplate이 null이면 즉시 로컬 상태 반환
-        if (reactiveRedisTemplate == null) {
-            return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
+        String key = HEALTH_KEY_PREFIX + instance.getInstanceId();
+        HealthSample local = freshLocalSample(instance);
+        if (local != null) {
+            return local.healthy() ? Mono.just(instance) : Mono.empty();
         }
+        return Mono.defer(() -> {
+                    var ops = reactiveRedisTemplate.opsForValue();
+                    Mono<Object> value = ops == null ? null : ops.get(key);
+                    return value == null ? Mono.empty() : value;
+                })
+                .timeout(REDIS_TIMEOUT)
+                .filter(value -> value instanceof Map<?, ?> data && data.get("isHealthy") instanceof Boolean)
+                .map(value -> (Map<?, ?>) value)
+                .map(data -> Boolean.TRUE.equals(data.get("isHealthy")))
+                .switchIfEmpty(Mono.fromSupplier(() -> locallyHealthy(instance)))
+                .onErrorResume(error -> Mono.fromSupplier(() -> locallyHealthy(instance)))
+                .filter(Boolean::booleanValue)
+                .map(healthy -> instance);
+    }
 
-        String healthKey = HEALTH_KEY_PREFIX + instance.getInstanceId();
+    private boolean locallyHealthy(LoadBalancedServiceBatchInstance instance) {
+        HealthSample sample = freshLocalSample(instance);
+        return sample != null && sample.healthy();
+    }
 
-        try {
-            // NPE 방지: opsForValue()도 null일 수 있음
-            if (reactiveRedisTemplate.opsForValue() == null) {
-                log.warn("ReactiveValueOperations가 null - 로컬 상태 사용: {}", instance.getInstanceId());
-                return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
-            }
-
-            // null 안전 처리를 위해 defer 사용
-            return Mono.defer(() -> {
-                        try {
-                            Mono<Object> redisMono = reactiveRedisTemplate.opsForValue().get(healthKey);
-                            // Redis 결과가 null인 경우 처리
-                            if (redisMono == null) {
-                                return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
-                            }
-                            return redisMono;
-                        } catch (Exception e) {
-                            log.error("Redis get() 호출 중 예외: {}", e.getMessage());
-                            return Mono.empty();
-                        }
-                    })
-                    .cast(Map.class)
-                    .flatMap(healthData -> {
-                        Boolean isHealthy = (Boolean) healthData.get("isHealthy");
-                        if (Boolean.TRUE.equals(isHealthy)) {
-                            instance.isHealthy.set(true);
-                            return Mono.just(instance);
-                        }
-                        instance.isHealthy.set(false);
-                        return Mono.empty();
-                    })
-                    .switchIfEmpty(Mono.defer(() -> {
-                        // 건강하지 않거나 데이터가 없는 경우
-                        log.warn("Redis에서 헬스 데이터 없음 ({}), 로컬 상태 사용", instance.getInstanceId());
-                        return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
-                    }))
-                    .onErrorResume(error -> {
-                        log.error("Redis에서 헬스 상태 조회 실패 ({}): {}", instance.getInstanceId(), error.getMessage());
-                        return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
-                    });
-        } catch (Exception e) {
-            log.error("Redis 헬스체크 중 예외 발생 ({}): {}", instance.getInstanceId(), e.getMessage());
-            return instance.isHealthy.get() ? Mono.just(instance) : Mono.empty();
-        }
+    private HealthSample freshLocalSample(LoadBalancedServiceBatchInstance instance) {
+        HealthSample sample = localHealth.get(instance.getInstanceId());
+        return sample != null && System.currentTimeMillis() - sample.checkedAt() <= CACHE_TTL_SECONDS * 1000
+                ? sample : null;
     }
 
     /**
@@ -552,7 +466,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
             return Mono.just(new HashMap<>());
         }
 
-        return metricsMono
+        return metricsMono.timeout(REDIS_TIMEOUT)
                 .map(values -> {
                     Map<String, Map<String, Object>> allMetrics = new HashMap<>();
                     if (values == null) {
@@ -577,8 +491,11 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      */
     @Override
     public Mono<Map<String, Object>> getDetailedStatusFromRedis() {
-        return getAllMetricsFromRedis()
-                .map(allMetrics -> {
+        return Mono.zip(Mono.defer(this::getAllMetricsFromRedis).onErrorReturn(Map.of()),
+                        getHealthyInstances(serviceId), getHealthyInstances(serviceBackupId))
+                .map(snapshot -> {
+                    Map<String, Map<String, Object>> allMetrics = snapshot.getT1();
+                    Set<String> healthyIds = snapshot.getT2().stream().map(ServiceInstance::getInstanceId).collect(Collectors.toSet());
                     Map<String, Object> status = new HashMap<>();
 
                     List<Map<String, Object>> instances = getDiscoveredInstances(this.serviceId).stream()
@@ -587,7 +504,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                                 instanceInfo.put("instanceId", instance.getInstanceId());
                                 instanceInfo.put("host", instance.getHost());
                                 instanceInfo.put("port", instance.getPort());
-                                instanceInfo.put("isHealthy", instance.isHealthy.get());
+                                instanceInfo.put("isHealthy", healthyIds.contains(instance.getInstanceId()));
                                 instanceInfo.put("uri", instance.getUri().toString());
 
                                 // Redis에서 메트릭 정보 추가
@@ -617,19 +534,13 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                             })
                             .collect(Collectors.toList());
 
-                    // 전체 상태 요약
-                    long healthyCount = getDiscoveredInstances(this.serviceId).stream()
-                            .mapToLong(instance -> instance.isHealthy.get() ? 1 : 0)
-                            .sum();
-
-                    List<LoadBalancedServiceBatchInstance> backupInstances = getDiscoveredInstances(this.serviceBackupId);
-
                     status.put("serviceId", serviceId);
                     status.put("backupServiceId", serviceBackupId);
                     status.put("strategy", LOAD_BALANCING_STRATEGY);
                     status.put("totalInstances", getDiscoveredInstances(this.serviceId).size());
-                    status.put("healthyInstances", healthyCount);
-                    status.put("backupInstances", backupInstances.size());
+                    status.put("healthyInstances", healthyIds.size());
+                    status.put("backupInstances", getDiscoveredInstances(serviceBackupId).size());
+                    status.put("healthyBackupInstances", snapshot.getT3().size());
                     status.put("metricsAvailableInstances", allMetrics.size());
                     status.put("instances", instances);
                     status.put("timestamp", System.currentTimeMillis());

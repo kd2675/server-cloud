@@ -11,8 +11,6 @@ import reactor.test.StepVerifier;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -22,59 +20,19 @@ import static org.mockito.Mockito.when;
 class FallbackBehaviorTest extends WeightedMetricsTestBase {
 
     @Test
-    @DisplayName("완전한 Redis 연결 실패 시 Eureka 기반 Fallback 동작")
-    void testGetWithCompleteRedisFailure() {
-        // Given - Redis 완전 실패
+    void doesNotRouteToUnverifiedInstancesIfRedisIsUnreachable() {
         when(reactiveValueOperations.get(anyString()))
                 .thenReturn(Mono.error(new RuntimeException("Redis connection timeout")));
 
-        // When
-        Flux<List<ServiceInstance>> result = supplier.get();
-
-        // Then - Eureka에서 3개 인스턴스 반환 (Mock 설정)
-        StepVerifier.create(result)
-                .expectNextMatches(instances -> {
-                    // Eureka Mock이 3개를 반환하므로 3개 기대
-                    assertThat(instances).hasSize(3);
-                    assertThat(instances.stream()
-                            .allMatch(inst -> inst.getServiceId().equals("service-batch")))
-                            .isTrue();
-                    
-                    Set<String> instanceIds = instances.stream()
-                            .map(ServiceInstance::getInstanceId)
-                            .collect(Collectors.toSet());
-                    assertThat(instanceIds).containsExactlyInAnyOrder(
-                            "service-batch-1", 
-                            "service-batch-2", 
-                            "service-batch-3"
-                    );
-                    
-                    return true;
-                })
-                .verifyComplete();
+        StepVerifier.create(supplier.get()).expectNext(List.of()).verifyComplete();
     }
 
     @Test
-    @DisplayName("Redis가 null일 때 Eureka 기반 동작")
-    void testGetWithNullRedis() {
-        // Given - Redis가 완전히 null인 Supplier
-        ExtendedServiceInstanceListSupplier supplierWithNullRedis =
+    void doesNotRouteToUnverifiedInstancesWithoutRedis() {
+        ExtendedServiceInstanceListSupplier noRedis =
                 new EurekaWeightedBasedRedisInstanceSupplier(context, discoveryClient, null);
 
-        // When
-        Flux<List<ServiceInstance>> result = supplierWithNullRedis.get();
-
-        // Then - Eureka에서 3개 조회
-        StepVerifier.create(result)
-                .expectNextMatches(instances -> {
-                    assertThat(instances).hasSize(3);
-                    assertThat(instances.stream()
-                            .allMatch(inst -> inst.getServiceId().equals("service-batch")))
-                            .isTrue();
-                    
-                    return true;
-                })
-                .verifyComplete();
+        StepVerifier.create(noRedis.get()).expectNext(List.of()).verifyComplete();
     }
 
     @Test
@@ -85,6 +43,8 @@ class FallbackBehaviorTest extends WeightedMetricsTestBase {
 
         when(reactiveValueOperations.get(anyString()))
                 .thenReturn(Mono.just(unhealthyData));
+        when(reactiveValueOperations.get("loadbalancer:health:service-batch-backup-1"))
+                .thenReturn(Mono.just(createHealthData(true)));
 
         // When
         Flux<List<ServiceInstance>> result = supplier.get();
@@ -110,6 +70,8 @@ class FallbackBehaviorTest extends WeightedMetricsTestBase {
 
         when(reactiveValueOperations.get(anyString()))
                 .thenReturn(Mono.just(unhealthyData));
+        when(reactiveValueOperations.get("loadbalancer:health:service-batch-backup-new"))
+                .thenReturn(Mono.just(createHealthData(true)));
         when(discoveryClient.getInstances("service-batch-backup"))
                 .thenReturn(List.of(createInstance("service-batch-backup", "service-batch-backup-new", "localhost", 8090)));
 
@@ -173,79 +135,10 @@ class FallbackBehaviorTest extends WeightedMetricsTestBase {
     }
 
     @Test
-    @DisplayName("Fallback 메서드 직접 테스트 - Redis 없을 때 Eureka 사용")
-    void testGetFallbackInstancesDirectly() {
-        // Given - Redis 없이 supplier 생성하여 Eureka fallback 로직 확인
-        ExtendedServiceInstanceListSupplier supplierWithoutRedis =
-                new EurekaWeightedBasedRedisInstanceSupplier(context, discoveryClient, null);
-        
-        // When
-        Flux<List<ServiceInstance>> result = supplierWithoutRedis.get();
+    void doesNotSelectABackupKnownToBeDown() {
+        when(reactiveValueOperations.get(anyString()))
+                .thenReturn(Mono.just(createHealthData(false)));
 
-        // Then
-        StepVerifier.create(result)
-                .expectNextMatches(instances -> {
-                    // Eureka Mock이 3개 반환
-                    assertThat(instances).hasSize(3);
-                    
-                    Set<String> expectedIds = Set.of(
-                            "service-batch-1", 
-                            "service-batch-2", 
-                            "service-batch-3"
-                    );
-                    Set<String> actualIds = instances.stream()
-                            .map(ServiceInstance::getInstanceId)
-                            .collect(Collectors.toSet());
-                    
-                    assertThat(actualIds).isEqualTo(expectedIds);
-                    
-                    instances.forEach(instance -> {
-                        assertThat(instance.getServiceId()).isEqualTo("service-batch");
-                        assertThat(instance.getHost()).isEqualTo("localhost");
-                        assertThat(instance.getPort()).isIn(8081, 8082, 8083);
-                        assertThat(instance.isSecure()).isFalse();
-                    });
-                    
-                    return true;
-                })
-                .verifyComplete();
-    }
-
-    @Test
-    @DisplayName("다양한 실패 시나리오에서의 Fallback 동작")
-    void testFallbackUnderVariousFailureScenarios() {
-        // 시나리오 1: Redis 타임아웃
-        when(reactiveValueOperations.get(anyString()))
-                .thenReturn(Mono.error(new RuntimeException("Read timeout")));
-        
-        StepVerifier.create(supplier.get())
-                .expectNextMatches(instances -> {
-                    // Eureka Fallback으로 3개
-                    assertThat(instances).hasSize(3);
-                    return true;
-                })
-                .verifyComplete();
-        
-        // 시나리오 2: Redis 네트워크 오류
-        when(reactiveValueOperations.get(anyString()))
-                .thenReturn(Mono.error(new RuntimeException("Network unreachable")));
-        
-        StepVerifier.create(supplier.get())
-                .expectNextMatches(instances -> {
-                    assertThat(instances).hasSize(3);
-                    return true;
-                })
-                .verifyComplete();
-        
-        // 시나리오 3: Redis 인증 실패
-        when(reactiveValueOperations.get(anyString()))
-                .thenReturn(Mono.error(new RuntimeException("Authentication failed")));
-        
-        StepVerifier.create(supplier.get())
-                .expectNextMatches(instances -> {
-                    assertThat(instances).hasSize(3);
-                    return true;
-                })
-                .verifyComplete();
+        StepVerifier.create(supplier.get()).expectNext(List.of()).verifyComplete();
     }
 }

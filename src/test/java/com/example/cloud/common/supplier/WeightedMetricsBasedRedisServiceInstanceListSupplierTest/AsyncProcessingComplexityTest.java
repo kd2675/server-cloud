@@ -220,23 +220,23 @@ class AsyncProcessingComplexityTest extends WeightedMetricsTestBase {
         Map<String, Object> fastMetrics = createMetricsData(30.0, 35.0, 40.0);
         Map<String, Object> slowMetrics = createMetricsData(40.0, 45.0, 50.0);
         
-        // 빠른 응답 (1초)
+        // 빠른 응답 (25ms)
         when(reactiveValueOperations.get("loadbalancer:health:service-batch-1"))
             .thenReturn(Mono.just(healthyData));
         when(reactiveValueOperations.get("loadbalancer:metrics:service-batch-1"))
-            .thenReturn(Mono.delay(Duration.ofSeconds(1)).thenReturn(Mono.just(fastMetrics)).flatMap(m -> m));
+            .thenReturn(Mono.delay(Duration.ofMillis(25)).thenReturn(Mono.just(fastMetrics)).flatMap(m -> m));
         
-        // 느린 응답 (2초) - 타임아웃(3초) 내
+        // 느린 응답 (150ms) - 타임아웃(500ms) 내
         when(reactiveValueOperations.get("loadbalancer:health:service-batch-2"))
             .thenReturn(Mono.just(healthyData));
         when(reactiveValueOperations.get("loadbalancer:metrics:service-batch-2"))
-            .thenReturn(Mono.delay(Duration.ofSeconds(2)).thenReturn(Mono.just(slowMetrics)).flatMap(m -> m));
+            .thenReturn(Mono.delay(Duration.ofMillis(150)).thenReturn(Mono.just(slowMetrics)).flatMap(m -> m));
         
-        // 매우 느린 응답 (4초) - 타임아웃(3초) 초과 -> onErrorReturn(100.0)
+        // 매우 느린 응답 (900ms) - 타임아웃(500ms) 초과 -> onErrorReturn(100.0)
         when(reactiveValueOperations.get("loadbalancer:health:service-batch-3"))
             .thenReturn(Mono.just(healthyData));
         when(reactiveValueOperations.get("loadbalancer:metrics:service-batch-3"))
-            .thenReturn(Mono.delay(Duration.ofSeconds(4)).then(Mono.just(createMetricsData(50.0, 55.0, 60.0))));
+            .thenReturn(Mono.delay(Duration.ofMillis(900)).then(Mono.just(createMetricsData(50.0, 55.0, 60.0))));
 
         // When
         Flux<List<ServiceInstance>> result = supplier.get();

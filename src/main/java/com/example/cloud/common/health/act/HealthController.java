@@ -5,8 +5,13 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
@@ -40,6 +45,13 @@ public class HealthController implements HealthIndicator {
         } catch (Exception e) {
             return Health.down().withException(e).build();
         }
+    }
+
+    @GetMapping("/batch")
+    public Mono<ResponseEntity<Map<String, Object>>> batchReadiness() {
+        return Mono.fromCallable(this::checkLoadBalancerHealth).subscribeOn(Schedulers.boundedElastic())
+                .map(status -> ResponseEntity.status("UP".equals(status.get("status"))
+                        ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).body(status));
     }
 
     /**
@@ -100,11 +112,13 @@ public class HealthController implements HealthIndicator {
             // Number 클래스 활용으로 Integer/Long 모두 처리
             long totalInstances = ((Number) detailedStatus.getOrDefault("totalInstances", 0)).longValue();
             long healthyInstances = ((Number) detailedStatus.getOrDefault("healthyInstances", 0)).longValue();
+            long healthyBackups = ((Number) detailedStatus.getOrDefault("healthyBackupInstances", 0)).longValue();
             long metricsAvailableInstances = ((Number) detailedStatus.getOrDefault("metricsAvailableInstances", 0)).longValue();
             
-            result.put("status", healthyInstances > 0 ? "UP" : "DOWN");
+            result.put("status", healthyInstances > 0 || healthyBackups > 0 ? "UP" : "DOWN");
             result.put("totalInstances", totalInstances);
             result.put("healthyInstances", healthyInstances);
+            result.put("healthyBackupInstances", healthyBackups);
             result.put("metricsAvailableInstances", metricsAvailableInstances);
             
             // 현재 최적 인스턴스 정보

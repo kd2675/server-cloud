@@ -1,80 +1,30 @@
 package com.example.cloud.common.supplier.WeightedMetricsBasedRedisServiceInstanceListSupplierTest;
 
-import com.example.cloud.common.supplier.EurekaWeightedBasedRedisInstanceSupplier;
-import com.example.cloud.common.supplier.ExtendedServiceInstanceListSupplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.cloud.client.ServiceInstance;
-import org.springframework.context.ConfigurableApplicationContext;
-import org.springframework.core.env.ConfigurableEnvironment;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 @DisplayName("연쇄 실패 시나리오 테스트")
 class CascadeFailureTest extends WeightedMetricsTestBase {
 
     @Test
-    @DisplayName("Redis + Eureka 연쇄 실패 시나리오 - Eureka Fallback 동작")
-    void testCascadeFailureRedisAndEureka() {
-        // Given - Redis 연결 실패
+    void recoversRoutingAfterRedisResumesReportingHealthyWorkers() {
         when(reactiveValueOperations.get(anyString()))
-            .thenReturn(Mono.error(new RuntimeException("Redis cluster down")));
+                .thenReturn(Mono.error(new RuntimeException("Redis cluster down")));
+        StepVerifier.create(supplier.get()).expectNext(java.util.List.of()).verifyComplete();
 
-        // When - Redis 실패 시 Eureka로 Fallback
-        Flux<List<ServiceInstance>> result = supplier.get();
-        
-        // Then - Eureka Mock이 3개 인스턴스 반환
-        StepVerifier.create(result)
-            .expectNextMatches(instances -> {
-                assertThat(instances).isNotNull();
-                // Eureka에서 3개 인스턴스 조회 성공
-                assertThat(instances).hasSize(3);
-                return true;
-            })
-            .verifyComplete();
-    }
-
-    @Test
-    @DisplayName("부분 복구 시나리오 테스트")
-    void testPartialRecoveryScenario() {
-        // Given - 점진적 복구 시뮬레이션
-        when(reactiveValueOperations.get(anyString()))
-            .thenReturn(Mono.error(new RuntimeException("All systems down"))) // 1차: 전체 실패
-            .thenReturn(Mono.just(createHealthData(true)))                    // 2차: Redis 복구
-            .thenReturn(Mono.just(createHealthData(true)));                   // 3차: 정상
-
-        // When & Then - 1차: 전체 실패 - Eureka fallback
-        StepVerifier.create(supplier.get())
-            .expectNextMatches(instances -> {
-                assertThat(instances).hasSize(3); // Eureka fallback
-                return true;
-            })
-            .verifyComplete();
-
-        // 2차: 부분 복구
-        StepVerifier.create(supplier.get())
-            .expectNextMatches(instances -> {
-                assertThat(instances).isNotEmpty();
-                return true;
-            })
-            .verifyComplete();
-
-        // 3차: 완전 복구
-        StepVerifier.create(supplier.get())
-            .expectNextMatches(instances -> {
-                assertThat(instances).isNotEmpty();
-                return true;
-            })
-            .verifyComplete();
+        when(reactiveValueOperations.get("loadbalancer:health:service-batch-1"))
+                .thenReturn(Mono.just(createHealthData(true)));
+        StepVerifier.create(supplier.get()).assertNext(instances -> {
+            assertThat(instances).hasSize(1);
+            assertThat(instances.getFirst().getInstanceId()).isEqualTo("service-batch-1");
+        }).verifyComplete();
     }
 
     @Test

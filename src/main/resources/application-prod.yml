@@ -6,6 +6,7 @@ eureka:
     service-url:
       defaultZone: http://kimd0.iptime.org:10210/eureka/  # 유레카 서버 주소
     fetch-registry: true
+    registry-fetch-interval-seconds: 5
     register-with-eureka: true
   instance:
     prefer-ip-address: true

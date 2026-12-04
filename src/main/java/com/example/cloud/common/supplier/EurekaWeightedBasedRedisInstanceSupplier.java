@@ -8,6 +8,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.client.discovery.DiscoveryClient;
+import org.springframework.cloud.client.loadbalancer.Request;
+import org.springframework.cloud.client.loadbalancer.RequestDataContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -19,11 +21,13 @@ import reactor.core.publisher.Mono;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
 @Service
 public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedServiceInstanceListSupplier {
+    public static final String EXCLUDED_WORKERS_ATTR = EurekaWeightedBasedRedisInstanceSupplier.class.getName() + ".excludedWorkers";
     private final String serviceId = "service-batch";
     private final String serviceBackupId = "service-batch-backup";
 
@@ -80,11 +84,29 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      */
     @Override
     public Flux<List<ServiceInstance>> get() {
+        return candidates(Set.of());
+    }
+
+    @Override
+    public Flux<List<ServiceInstance>> get(Request request) {
+        Object excluded = request.getContext() instanceof RequestDataContext context
+                ? context.getClientRequest().getAttributes().get(EXCLUDED_WORKERS_ATTR) : null;
+        return candidates(excluded instanceof Set<?> ids ? ids : Set.of());
+    }
+
+    private Flux<List<ServiceInstance>> candidates(Set<?> excluded) {
         return getHealthyInstances(serviceId)
+                .map(instances -> instances.stream()
+                        .filter(instance -> !excluded.contains(instance.getInstanceId()))
+                        .toList())
                 .flatMap(this::createWeightedInstanceListAsync)
                 .onErrorReturn(List.of())
-                .flatMap(instances -> instances.isEmpty() ? getFallbackInstances() : Mono.just(instances))
+                .flatMap(instances -> instances.isEmpty() ? getFallbackInstances(excluded) : Mono.just(instances))
                 .flux();
+    }
+
+    public void recordConnectionFailure(ServiceInstance instance) {
+        storeLatestHealth(instance.getInstanceId(), new HealthSample(false, System.nanoTime()));
     }
 
     /**
@@ -257,9 +279,10 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
      * Fallback 인스턴스는 매번 Eureka에서 다시 조회한다.
      * service-batch-backup이 server-cloud 기동 이후 등록되어도 재시작 없이 반영하기 위해서다.
      */
-    private Mono<List<ServiceInstance>> getFallbackInstances() {
+    private Mono<List<ServiceInstance>> getFallbackInstances(Set<?> excluded) {
         return getHealthyInstances(serviceBackupId).map(instances ->
-                instances.stream().map(ServiceInstance.class::cast).toList());
+                instances.stream().filter(instance -> !excluded.contains(instance.getInstanceId()))
+                        .map(ServiceInstance.class::cast).toList());
     }
 
     @PostConstruct
@@ -290,22 +313,28 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     }
 
     private Mono<Void> monitorInstance(LoadBalancedServiceBatchInstance instance) {
-        return webClient.get()
-                .uri(instance.getUri() + "/actuator/health")
-                .retrieve()
-                .toBodilessEntity()
-                .timeout(Duration.ofSeconds(5))
-                .map(response -> response.getStatusCode().is2xxSuccessful())
-                .onErrorReturn(false)
-                .flatMap(healthy -> {
-                    String id = instance.getInstanceId();
-                    HealthSample previous = localHealth.put(id, new HealthSample(healthy, System.currentTimeMillis()));
-                    if (previous == null || previous.healthy() != healthy) {
-                        log.info("Batch worker health changed: instance={}, healthy={}", id, healthy);
-                    }
-                    return cacheSafely(() -> saveHealthStatusToRedis(id, healthy))
-                            .then(healthy ? collectLoadMetrics(instance) : cacheSafely(() -> removeMetricsFromRedis(id)));
-                });
+        return Mono.defer(() -> {
+            long probeStartedAt = System.nanoTime();
+            return webClient.get()
+                    .uri(instance.getUri() + "/actuator/health")
+                    .retrieve()
+                    .toBodilessEntity()
+                    .timeout(Duration.ofSeconds(5))
+                    .map(response -> response.getStatusCode().is2xxSuccessful())
+                    .onErrorReturn(false)
+                    .flatMap(healthy -> {
+                        String id = instance.getInstanceId();
+                        HealthSample previous = localHealth.get(id);
+                        if (!storeLatestHealth(id, new HealthSample(healthy, probeStartedAt))) {
+                            return Mono.empty();
+                        }
+                        if (previous == null || previous.healthy() != healthy) {
+                            log.info("Batch worker health changed: instance={}, healthy={}", id, healthy);
+                        }
+                        return cacheSafely(() -> saveHealthStatusToRedis(id, healthy))
+                                .then(healthy ? collectLoadMetrics(instance) : cacheSafely(() -> removeMetricsFromRedis(id)));
+                    });
+        });
     }
 
     private Mono<Void> collectLoadMetrics(LoadBalancedServiceBatchInstance instance) {
@@ -324,6 +353,12 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
     }
 
     private record HealthSample(boolean healthy, long checkedAt) {}
+
+    private boolean storeLatestHealth(String instanceId, HealthSample sample) {
+        // A probe started before a connection failure can complete after it with an older result.
+        return localHealth.merge(instanceId, sample,
+                (previous, incoming) -> incoming.checkedAt() - previous.checkedAt() >= 0 ? incoming : previous) == sample;
+    }
 
     /**
      * Redis에 헬스 상태 저장 (타입 안전한 방식)
@@ -376,9 +411,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
         if (reactiveRedisTemplate == null) return Mono.empty();
 
         String metricsKey = METRICS_KEY_PREFIX + instanceId;
-        String healthKey = HEALTH_KEY_PREFIX + instanceId;
-
-        return reactiveRedisTemplate.delete(metricsKey, healthKey).then();
+        return reactiveRedisTemplate.delete(metricsKey).then();
     }
 
     /**
@@ -435,7 +468,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
 
     private HealthSample freshLocalSample(LoadBalancedServiceBatchInstance instance) {
         HealthSample sample = localHealth.get(instance.getInstanceId());
-        return sample != null && System.currentTimeMillis() - sample.checkedAt() <= CACHE_TTL_SECONDS * 1000
+        return sample != null && System.nanoTime() - sample.checkedAt() <= TimeUnit.SECONDS.toNanos(CACHE_TTL_SECONDS)
                 ? sample : null;
     }
 
@@ -539,6 +572,7 @@ public class EurekaWeightedBasedRedisInstanceSupplier implements ExtendedService
                     status.put("strategy", LOAD_BALANCING_STRATEGY);
                     status.put("totalInstances", getDiscoveredInstances(this.serviceId).size());
                     status.put("healthyInstances", healthyIds.size());
+                    status.put("healthyPrimaryWorkerIds", healthyIds.stream().sorted().toList());
                     status.put("backupInstances", getDiscoveredInstances(serviceBackupId).size());
                     status.put("healthyBackupInstances", snapshot.getT3().size());
                     status.put("metricsAvailableInstances", allMetrics.size());

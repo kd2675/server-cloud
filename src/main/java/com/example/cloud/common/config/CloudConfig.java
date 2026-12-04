@@ -26,6 +26,8 @@ import reactor.core.publisher.Mono;
 import java.util.HashSet;
 import java.util.Set;
 
+import static org.springframework.cloud.gateway.support.RouteMetadataUtils.CONNECT_TIMEOUT_ATTR;
+
 @Configuration
 @RequiredArgsConstructor
 @ComponentScan(basePackages = {"org.example.core"})
@@ -56,6 +58,7 @@ public class CloudConfig {
 
     // LoadBalancer용 URI 추가
     private static final String LB_SERVICE_BATCH = "lb://service-batch";
+    private static final int BATCH_CONNECT_TIMEOUT_MS = 1500;
     private static final String LB_SERVER_MEMBER = "lb://server-member";
     private static final String LB_SERVER_FILE = "lb://server-file";
     private static final String LB_SERVICE_COCOIN = "lb://service-cocoin";
@@ -213,9 +216,10 @@ public class CloudConfig {
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
                                 .setRequestHeader(AUTH_HEADER, "second")
                         )
+                        .metadata(CONNECT_TIMEOUT_ATTR, BATCH_CONNECT_TIMEOUT_MS)
                         .uri(LB_SERVICE_BATCH)
                 )
-                // A write may already have taken effect when the worker returns an error or loses the response.
+                // BatchWorkerFailoverFilter retries only a connection failure before request transmission.
                 .route("service-batch-write-no-fallback", r -> r
                         .path("/service/batch/**")
                         .and()
@@ -225,9 +229,10 @@ public class CloudConfig {
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
                                 .setRequestHeader(AUTH_HEADER, "second")
                         )
+                        .metadata(CONNECT_TIMEOUT_ATTR, BATCH_CONNECT_TIMEOUT_MS)
                         .uri(LB_SERVICE_BATCH)
                 )
-                .route("service-batch-loadbalanced", r -> r.path("/service/batch/**")
+                .route(BatchWorkerFailoverFilter.READ_ROUTE_ID, r -> r.path("/service/batch/**")
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
@@ -243,6 +248,7 @@ public class CloudConfig {
                                         .setSeries(HttpStatus.Series.SERVER_ERROR)
                                 )
                         )
+                        .metadata(CONNECT_TIMEOUT_ATTR, BATCH_CONNECT_TIMEOUT_MS)
                         .uri(LB_SERVICE_BATCH) // 로드밸런서 URI 사용
                 )
 

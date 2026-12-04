@@ -15,6 +15,7 @@ import reactor.core.scheduler.Schedulers;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -32,7 +33,7 @@ public class HealthController implements HealthIndicator {
     @Override
     public Health health() {
         try {
-            Map<String, Object> loadBalancerStatus = checkLoadBalancerHealth();
+            Map<String, Object> loadBalancerStatus = checkLoadBalancerHealth(false);
             Map<String, Object> details = checkInternalHealth();
 
             details.put("loadBalancer", loadBalancerStatus);
@@ -49,7 +50,7 @@ public class HealthController implements HealthIndicator {
 
     @GetMapping("/batch")
     public Mono<ResponseEntity<Map<String, Object>>> batchReadiness() {
-        return Mono.fromCallable(this::checkLoadBalancerHealth).subscribeOn(Schedulers.boundedElastic())
+        return Mono.fromCallable(() -> checkLoadBalancerHealth(true)).subscribeOn(Schedulers.boundedElastic())
                 .map(status -> ResponseEntity.status("UP".equals(status.get("status"))
                         ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).body(status));
     }
@@ -95,7 +96,7 @@ public class HealthController implements HealthIndicator {
     /**
      * LoadBalancer 상태 체크
      */
-    private Map<String, Object> checkLoadBalancerHealth() {
+    private Map<String, Object> checkLoadBalancerHealth(boolean includeWorkerIds) {
         Map<String, Object> result = new HashMap<>();
         
         try {
@@ -120,6 +121,9 @@ public class HealthController implements HealthIndicator {
             result.put("healthyInstances", healthyInstances);
             result.put("healthyBackupInstances", healthyBackups);
             result.put("metricsAvailableInstances", metricsAvailableInstances);
+            if (includeWorkerIds) {
+                result.put("healthyPrimaryWorkerIds", detailedStatus.getOrDefault("healthyPrimaryWorkerIds", List.of()));
+            }
             
             // 현재 최적 인스턴스 정보
             Map<String, Object> bestInstance = (Map<String, Object>) detailedStatus.get("currentBestInstance");

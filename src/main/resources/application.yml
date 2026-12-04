@@ -26,6 +26,8 @@ spring:
           enabled: true
           lower-case-service-id: true
     loadbalancer:
+      cache:
+        enabled: false # Eureka already caches the registry.
       ribbon:
         enabled: false  # Ribbon 비활성화, Spring Cloud LoadBalancer 사용
 

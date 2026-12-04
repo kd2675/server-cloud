@@ -40,7 +40,7 @@ public class GlobalErrorWebExceptionHandler extends AbstractErrorWebExceptionHan
 
     @Override
     protected void logError(ServerRequest request, ServerResponse response, Throwable error) {
-        if (error instanceof NotFoundException && response.statusCode().value() == 503) {
+        if (error instanceof NotFoundException) {
             log.warn("No available upstream instance: requestId={}, status={}",
                     request.exchange().getRequest().getId(), response.statusCode().value());
         } else {
@@ -62,13 +62,12 @@ public class GlobalErrorWebExceptionHandler extends AbstractErrorWebExceptionHan
             return ServerResponse.status(error1.getErrorCode().getHttpStatus())
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(BodyInserters.fromValue(errorPropertiesMap));
-        } else if (error instanceof NotFoundException unavailable
-                && unavailable.getStatusCode().value() == 503) {
+        } else if (error instanceof NotFoundException) {
             errorPropertiesMap.put("success", false);
             errorPropertiesMap.put("code", 503);
             errorPropertiesMap.put("message", "처리 가능한 서비스 인스턴스가 없습니다");
 
-            return ServerResponse.status(unavailable.getStatusCode())
+            return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(BodyInserters.fromValue(errorPropertiesMap));
         } else if (error instanceof SpringCloudCircuitBreakerFilterFactory.CircuitBreakerStatusCodeException error2) {

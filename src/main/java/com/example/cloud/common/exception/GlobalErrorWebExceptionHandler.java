@@ -8,6 +8,7 @@ import org.springframework.boot.web.error.ErrorAttributeOptions;
 import org.springframework.boot.web.reactive.error.DefaultErrorAttributes;
 import org.springframework.boot.web.reactive.error.ErrorAttributes;
 import org.springframework.cloud.gateway.filter.factory.SpringCloudCircuitBreakerFilterFactory;
+import org.springframework.cloud.gateway.support.NotFoundException;
 import org.springframework.context.ApplicationContext;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
@@ -37,6 +38,16 @@ public class GlobalErrorWebExceptionHandler extends AbstractErrorWebExceptionHan
         return RouterFunctions.route(RequestPredicates.all(), this::renderErrorResponse);
     }
 
+    @Override
+    protected void logError(ServerRequest request, ServerResponse response, Throwable error) {
+        if (error instanceof NotFoundException && response.statusCode().value() == 503) {
+            log.warn("No available upstream instance: requestId={}, status={}",
+                    request.exchange().getRequest().getId(), response.statusCode().value());
+        } else {
+            super.logError(request, response, error);
+        }
+    }
+
     private Mono<ServerResponse> renderErrorResponse(ServerRequest request) {
         Map<String, Object> errorPropertiesMap = getErrorAttributes(request, ErrorAttributeOptions.defaults());
         Throwable error = getError(request);
@@ -49,6 +60,15 @@ public class GlobalErrorWebExceptionHandler extends AbstractErrorWebExceptionHan
             errorPropertiesMap.put("message", error1.getErrorCode().getMessage());
 
             return ServerResponse.status(error1.getErrorCode().getHttpStatus())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(BodyInserters.fromValue(errorPropertiesMap));
+        } else if (error instanceof NotFoundException unavailable
+                && unavailable.getStatusCode().value() == 503) {
+            errorPropertiesMap.put("success", false);
+            errorPropertiesMap.put("code", 503);
+            errorPropertiesMap.put("message", "처리 가능한 서비스 인스턴스가 없습니다");
+
+            return ServerResponse.status(unavailable.getStatusCode())
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(BodyInserters.fromValue(errorPropertiesMap));
         } else if (error instanceof SpringCloudCircuitBreakerFilterFactory.CircuitBreakerStatusCodeException error2) {

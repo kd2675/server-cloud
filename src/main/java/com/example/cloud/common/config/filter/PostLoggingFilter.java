@@ -5,12 +5,12 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.gateway.filter.GatewayFilter;
 import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
-import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.http.server.reactive.ServerHttpResponse;
+import org.springframework.cloud.gateway.route.Route;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Component;
-import reactor.core.publisher.Mono;
 
-// PostLoggingFilter
+import static org.springframework.cloud.gateway.support.ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR;
+
 @Slf4j
 @Component
 public class PostLoggingFilter extends AbstractGatewayFilterFactory<PostLoggingFilter.Config> {
@@ -22,10 +22,21 @@ public class PostLoggingFilter extends AbstractGatewayFilterFactory<PostLoggingF
     @Override
     public GatewayFilter apply(Config config) {
         return (exchange, chain) -> {
-            return chain.filter(exchange).then(Mono.fromRunnable( () -> {
-                ServerHttpResponse response = exchange.getResponse();
-                log.info("response status : {} ", response.getStatusCode());
-            }));
+            String requestId = exchange.getRequest().getId();
+            Route route = exchange.getAttribute(GATEWAY_ROUTE_ATTR);
+            String routeId = route == null ? "-" : route.getId();
+            return chain.filter(exchange)
+                    .doOnSuccess(ignored -> {
+                        HttpStatusCode status = exchange.getResponse().getStatusCode();
+                        if (status != null && status.is5xxServerError()) {
+                            log.warn("Gateway response: requestId={}, route={}, status={}", requestId, routeId, status.value());
+                        } else {
+                            log.info("Gateway response: requestId={}, route={}, status={}",
+                                    requestId, routeId, status == null ? 200 : status.value());
+                        }
+                    })
+                    .doOnError(failure -> log.warn("Gateway request failed: requestId={}, route={}, errorType={}",
+                            requestId, routeId, failure.getClass().getSimpleName()));
         };
     }
 

@@ -33,7 +33,11 @@ import static org.springframework.cloud.gateway.support.RouteMetadataUtils.CONNE
 @ComponentScan(basePackages = {"org.example.core"})
 public class CloudConfig {
     private static final String AUTH_HEADER = "Auth-header";
-    private static final String CLOUD_AUTH_HEADER_VALUE = "cloud";
+    @Value("${CLOUD_AUTH_HEADER_VALUE}")
+    private String gatewayHeader;
+
+    @Value("${INTERNAL_AUTH_HEADER_VALUE}")
+    private String internalHeader;
 
     @Value("${path.server.member.url}")
     private String serverUrlMember;
@@ -84,7 +88,7 @@ public class CloudConfig {
             }
 
             String authHeader = request.getHeaders().getFirst(AUTH_HEADER);
-            if (!CLOUD_AUTH_HEADER_VALUE.equals(authHeader)) {
+            if (gatewayHeader.isBlank() || !gatewayHeader.equals(authHeader)) {
                 ServerHttpResponse response = ctx.getResponse();
                 response.setStatusCode(HttpStatus.UNAUTHORIZED);
                 return response.setComplete();
@@ -135,6 +139,8 @@ public class CloudConfig {
 
     @Bean
     public RouteLocator routeConfig(RouteLocatorBuilder builder) {
+        org.springframework.util.Assert.hasText(gatewayHeader, "CLOUD_AUTH_HEADER_VALUE is required");
+        org.springframework.util.Assert.hasText(internalHeader, "INTERNAL_AUTH_HEADER_VALUE is required");
         Set<String> fallbackStatusCodes = new HashSet<>();
         for (int i = 400; i < 600; i++) {
             fallbackStatusCodes.add(String.valueOf(i));
@@ -148,7 +154,7 @@ public class CloudConfig {
                 .route("health", r -> r.path("/test/circuit")
                         .filters(
                                 f -> f.setPath("/server/cloud/health/circuit")
-                                        .setRequestHeader(AUTH_HEADER, CLOUD_AUTH_HEADER_VALUE)
+                                        .setRequestHeader(AUTH_HEADER, gatewayHeader)
                                         .circuitBreaker(
                                                 c -> c.setName("myCircuitBreaker")
                                                         .setStatusCodes(fallbackStatusCodes)
@@ -161,12 +167,12 @@ public class CloudConfig {
                 ).route(r -> r.path("/file/**")
                         .filters(
                                 f -> f.rewritePath("/file(?<segment>/?.*)", "${segment}")
-                                        .setRequestHeader(AUTH_HEADER, "second")
+                                        .setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .uri(serverUrlFile)
                 ).route(r -> r.path("/batch/**")
                         .filters(
-                                f -> f.setRequestHeader(AUTH_HEADER, "second")
+                                f -> f.setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .uri(serverUrlBatch)
                 ).route(r -> r.path("/member/**")
@@ -174,7 +180,7 @@ public class CloudConfig {
                                 f -> f.filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                         .filter(headerFilter.apply(new HeaderFilter.Config()))
                                         .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-                                        .setRequestHeader(AUTH_HEADER, "second")
+                                        .setRequestHeader(AUTH_HEADER, internalHeader)
 //                                                .circuitBreaker(c -> c.setName("circuitBreaker"))
                         )
                         .uri(serverUrlMember)
@@ -187,7 +193,7 @@ public class CloudConfig {
                                                 c -> c.setName("myCircuitBreaker")
                                                         .setStatusCodes(fallbackStatusCodes)
                                         )
-                                        .setRequestHeader(AUTH_HEADER, "second")
+                                        .setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .uri(serverUrlCocoin)
                 ).route(r -> r.path("/cocoin/**")
@@ -198,7 +204,7 @@ public class CloudConfig {
                                                 c -> c.setName("myCircuitBreaker")
                                                         .setStatusCodes(fallbackStatusCodes)
                                         )
-                                        .setRequestHeader(AUTH_HEADER, "second")
+                                        .setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .uri(serverUrlCocoin)
                 )
@@ -206,7 +212,7 @@ public class CloudConfig {
 //                        .filters(
 //                                f -> f.filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
 //                                        .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-//                                        .setRequestHeader("Auth-header", "second")
+//                                        .setRequestHeader("Auth-header", internalHeader)
 //                        )
 //                        .uri(serverUrlServiceBatch)
 //                )
@@ -214,7 +220,7 @@ public class CloudConfig {
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-                                .setRequestHeader(AUTH_HEADER, "second")
+                                .setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .metadata(CONNECT_TIMEOUT_ATTR, BATCH_CONNECT_TIMEOUT_MS)
                         .uri(LB_SERVICE_BATCH)
@@ -227,7 +233,7 @@ public class CloudConfig {
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-                                .setRequestHeader(AUTH_HEADER, "second")
+                                .setRequestHeader(AUTH_HEADER, internalHeader)
                         )
                         .metadata(CONNECT_TIMEOUT_ATTR, BATCH_CONNECT_TIMEOUT_MS)
                         .uri(LB_SERVICE_BATCH)
@@ -236,7 +242,7 @@ public class CloudConfig {
                         .filters(f -> f
                                 .filter(preLoggingFilter.apply(new PreLoggingFilter.Config()))
                                 .filter(postLoggingFilter.apply(new PostLoggingFilter.Config()))
-                                .setRequestHeader(AUTH_HEADER, "second")
+                                .setRequestHeader(AUTH_HEADER, internalHeader)
                                 .circuitBreaker(c -> c
                                         .setName("serviceBatchCircuitBreaker")
                                         .setStatusCodes(serviceBatchFallbackStatusCodes)
@@ -270,7 +276,7 @@ public class CloudConfig {
 ////                        .setStatusCode(HttpStatus.TOO_MANY_REQUESTS)
 ////                        .setHeaderName(HttpStatus.TOO_MANY_REQUESTS.name())
 ////                ))
-//                .before(BeforeFilterFunctions.addRequestHeader("Auth-header", "second"))
+//                .before(BeforeFilterFunctions.addRequestHeader("Auth-header", internalHeader))
 //                .build()
 //                .and(
 //                        route("auth-route")
@@ -288,7 +294,7 @@ public class CloudConfig {
 ////                                        .setHeaderName(HttpStatus.TOO_MANY_REQUESTS.name())
 ////                                ))
 //                                .filter(JWTFilterFunctions())
-//                                .before(BeforeFilterFunctions.addRequestHeader("Auth-header", "second"))
+//                                .before(BeforeFilterFunctions.addRequestHeader("Auth-header", internalHeader))
 //                                .build()
 //                );
     }

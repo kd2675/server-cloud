@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class AuthorizationTokenFilterTest {
-    private static final String SECRET = "testtesttesttesttsttesttesttesttest";
+    private static final String SECRET = "test-only-signature-key-0000000000000000000000000000000000000000";
 
     @Test
     void setsUserContextHeadersFromJwtAndRemovesClientSuppliedUserHeaders() {

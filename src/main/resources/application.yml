@@ -64,7 +64,7 @@ server:
       timeout: 86400
 
 jwt:
-  secret: testtesttesttesttsttesttesttesttest
+  secret: ${JWT_SECRET}
 
 management:
   endpoints:

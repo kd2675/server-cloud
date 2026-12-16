@@ -17,6 +17,9 @@ services:
       - network_prod
     ports:
       - 10200:10200
+    env_file:
+      - path: ${SERVER_CLOUD_ENV_FILE:-../.env}
+        format: raw
     environment:
       - TZ=Asia/Seoul
       - USE_PROFILE=prod

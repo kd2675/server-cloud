@@ -38,3 +38,7 @@ out/
 
 # Project exclude paths
 /logs/
+
+/.env
+/.env.*
+!/.env.example
